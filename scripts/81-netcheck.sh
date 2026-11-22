@@ -8,6 +8,7 @@
 # once an hour" rebooted every hour, all evening. A reboot does not bring back
 # the internet; over a three-day outage that would be ~70 pointless reboots.
 #
+# Reboots are cold (power off + RTC alarm, 2026-11-22): see the section below.
 # Now: the 1st reboot after 30 min offline, then each next one only after
 # 1h, 2h, 4h, 8h, then every 12h. Any successful check resets the ladder.
 #
@@ -76,12 +77,63 @@ if [[ $n -ge 6 ]]; then
     echo "$now" > "$LAST_REBOOT"
     echo $(( k + 1 )) > "$REBOOTS"
     echo 0 > "$FAILS"
-    logger -t shibuya-netcheck "still no connectivity after restarting networking — reboot #$((k + 1))"
-    systemctl reboot
+    logger -t shibuya-netcheck "still no connectivity after restarting networking — cold reboot #$((k + 1))"
+    # A warm reboot leaves the Wi-Fi chip powered, and a wedged chip stays wedged
+    # (2026-11-22: five warm reboots, no luck; unplugging fixed it at once).
+    /usr/local/bin/shibuya-coldboot || systemctl reboot
   else
     logger -t shibuya-netcheck "reboot skipped: next one no sooner than $(( (pause - (now - last)) / 60 )) min (reboot #$((k + 1)) of this outage)"
   fi
 fi
+EOF
+
+section "cold reboot: power off, RTC alarm powers back on"
+# 2026-11-22: the BCM43455 Wi-Fi chip wedged (ASSOC-REJECT status_code=16 from
+# bssid 00:00:00:00:00:00 on both bands, "set chanspec fail -52" in the kernel).
+# Five warm reboots did not help: a reboot does not cut the chip's power. Pulling
+# the plug did. This does the same from software: with POWER_OFF_ON_HALT=1 the
+# bootloader switches the PMIC rails off on halt, and the RTC alarm wakes the board.
+EE_NOW="$(rpi-eeprom-config 2>/dev/null || true)"
+if [[ -z "$EE_NOW" ]]; then
+  warn "rpi-eeprom-config could not read the EEPROM — POWER_OFF_ON_HALT left alone"
+elif grep -qx 'POWER_OFF_ON_HALT=1' <<<"$EE_NOW"; then
+  skip "EEPROM already has POWER_OFF_ON_HALT=1"
+else
+  EE_NEW="$(mktemp)"
+  if grep -q '^POWER_OFF_ON_HALT=' <<<"$EE_NOW"; then
+    sed 's/^POWER_OFF_ON_HALT=.*/POWER_OFF_ON_HALT=1/' <<<"$EE_NOW" > "$EE_NEW"
+  else
+    printf '%s\nPOWER_OFF_ON_HALT=1\n' "$EE_NOW" > "$EE_NEW"
+  fi
+  rpi-eeprom-config --apply "$EE_NEW"
+  rm -f "$EE_NEW"
+  warn "EEPROM update staged: POWER_OFF_ON_HALT=1 takes effect after the next reboot"
+fi
+
+write_file /usr/local/bin/shibuya-coldboot 0755 <<'EOF'
+#!/usr/bin/env bash
+# Full power cycle: arm the RTC alarm, power off, the alarm switches the board
+# back on. Exits non-zero WITHOUT powering off if anything is not in place —
+# the caller then falls back to a warm reboot. Never leave the Pi off for good.
+#   shibuya-coldboot [seconds]     (default 120)
+set -uo pipefail
+WAIT="${1:-120}"   # must outlast the shutdown itself, or the alarm fires too early
+ALARM=/sys/class/rtc/rtc0/wakealarm
+
+if ! rpi-eeprom-config 2>/dev/null | grep -qx 'POWER_OFF_ON_HALT=1'; then
+  logger -t shibuya-coldboot "POWER_OFF_ON_HALT is not 1 in the running EEPROM — not powering off"
+  exit 1
+fi
+[[ -w "$ALARM" ]] || { logger -t shibuya-coldboot "no ${ALARM}"; exit 1; }
+
+echo 0 > "$ALARM"
+echo "+${WAIT}" > "$ALARM"
+if [[ -z "$(cat "$ALARM")" ]]; then
+  logger -t shibuya-coldboot "RTC alarm did not stick — not powering off"
+  exit 1
+fi
+logger -t shibuya-coldboot "RTC alarm in ${WAIT}s, powering off"
+systemctl poweroff
 EOF
 
 write_file /etc/systemd/system/shibuya-netcheck.service 0644 <<'EOF'
