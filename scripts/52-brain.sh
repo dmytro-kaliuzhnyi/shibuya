@@ -96,6 +96,29 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+# Автоответы в чатах из ~/brain/tracking/send-policy.md (решено 2026-11-28: Валя, Вадим).
+# Раз в минуту; tick.py сам ждёт 5 мин моего молчания. Выключить: touch ~/.config/brain/autoreply.off
+write_user_file ".config/systemd/user/brain-autoreply.service" 0644 <<EOF
+[Unit]
+Description=brain: автоответ от моего имени в разрешённых чатах
+After=network-online.target
+[Service]
+Type=oneshot
+Environment=PATH=${USER_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=${WORK}
+ExecStart=${USER_HOME}/.local/share/telegram-mcp/.venv/bin/python -I ${WORK}/scripts/autoreply/tick.py
+TimeoutStartSec=15min
+EOF
+write_user_file ".config/systemd/user/brain-autoreply.timer" 0644 <<'EOF'
+[Unit]
+Description=brain: проверка автоответов раз в минуту
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1min
+AccuracySec=10s
+[Install]
+WantedBy=timers.target
+EOF
 chown -R "${USER_NAME}:${USER_NAME}" "${USER_HOME}/.config/systemd"
 
 uctl() { as_user env XDG_RUNTIME_DIR="/run/user/${UID_N}" systemctl --user "$@"; }
@@ -106,6 +129,14 @@ if [ -d "/run/user/${UID_N}" ]; then
     uctl enable --now brain-digest.timer >/dev/null 2>&1 && ok "brain-digest.timer включён" || warn "brain-digest.timer не включился"
   else
     warn "brain-digest.timer НЕ включаю: нет токена, курсора или рабочей копии"
+  fi
+  # автоответчик — только при своей сессии Pi и корпусе стиля
+  if as_user test -s "$TOKEN" && as_user ls "${USER_HOME}/.local/state/brain/style/"*.md >/dev/null 2>&1 \
+     && as_user bash -c 'PATH=$HOME/.local/bin:/usr/bin:/bin OP_SERVICE_ACCOUNT_TOKEN=$(cat ~/.config/brain/op-token) op read op://brain-automation/telegram-mcp/session_string_pi' >/dev/null 2>&1; then
+    uctl enable --now brain-autoreply.timer >/dev/null 2>&1 && ok "brain-autoreply.timer включён" || warn "brain-autoreply.timer не включился"
+  else
+    uctl disable --now brain-autoreply.timer >/dev/null 2>&1 || true
+    warn "brain-autoreply.timer НЕ включаю: нет session_string_pi в 1Password или корпуса стиля (~/.local/state/brain/style)"
   fi
 else
   warn "нет /run/user/${UID_N} — после логина: systemctl --user enable --now brain-sync.timer brain-digest.timer"
