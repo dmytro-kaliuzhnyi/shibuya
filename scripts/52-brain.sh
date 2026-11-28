@@ -119,6 +119,21 @@ AccuracySec=10s
 [Install]
 WantedBy=timers.target
 EOF
+# Бот brain (свой, не hq: в hq ответы считаются вердиктами по часам) принимает мои
+# ответы на пинги автоответчика («да» / свой текст / «нет»). Долгий полинг getUpdates.
+write_user_file ".config/systemd/user/brain-bot.service" 0644 <<EOF
+[Unit]
+Description=brain: бот для подтверждения ответов (getUpdates)
+After=network-online.target
+[Service]
+Type=simple
+Environment=PATH=${USER_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -I ${WORK}/scripts/autoreply/bot.py
+Restart=always
+RestartSec=15
+[Install]
+WantedBy=default.target
+EOF
 chown -R "${USER_NAME}:${USER_NAME}" "${USER_HOME}/.config/systemd"
 
 uctl() { as_user env XDG_RUNTIME_DIR="/run/user/${UID_N}" systemctl --user "$@"; }
@@ -129,6 +144,12 @@ if [ -d "/run/user/${UID_N}" ]; then
     uctl enable --now brain-digest.timer >/dev/null 2>&1 && ok "brain-digest.timer включён" || warn "brain-digest.timer не включился"
   else
     warn "brain-digest.timer НЕ включаю: нет токена, курсора или рабочей копии"
+  fi
+  if as_user bash -c 'PATH=$HOME/.local/bin:/usr/bin:/bin OP_SERVICE_ACCOUNT_TOKEN=$(cat ~/.config/brain/op-token) op read op://brain-automation/telegram-mcp/bot_token' >/dev/null 2>&1; then
+    uctl enable brain-bot.service >/dev/null 2>&1; uctl restart brain-bot.service >/dev/null 2>&1 \
+      && ok "brain-bot.service запущен" || warn "brain-bot.service не запустился"
+  else
+    warn "brain-bot.service НЕ запускаю: нет bot_token (с Mac: bash ~/brain/scripts/autoreply/setup-bot.sh)"
   fi
   # автоответчик — только при своей сессии Pi и корпусе стиля
   if as_user test -s "$TOKEN" && as_user ls "${USER_HOME}/.local/state/brain/style/"*.md >/dev/null 2>&1 \
